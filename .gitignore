@@ -1,1 +1,13 @@
 .workbuddy/
+
+# Keil 编译中间产物（保留 .uvprojx / .hex / .sct / 源码）
+*.o
+*.d
+*.crf
+*.axf
+*.dep
+*.lnp
+*.htm
+*.map
+*.lst
+build.log
