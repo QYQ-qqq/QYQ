@@ -3,7 +3,7 @@
 
 /*=============================================================================
  * 野火 F103 指南者：中断按键 + 串口收发 + SysTick 自动七色 + 串口数字命令
- *   —— 在 main_exti_uart_systick.c 基础上，增加串口发 1/2/3/4 控制
+ *   + DHT11 温湿度采集（实时上报电脑）
  *
  * 硬件：
  *   蜂鸣器 BEEP -> PA8，高电平响、低电平停
@@ -11,6 +11,7 @@
  *   KEY1  -> PA0 (EXTI0)，按下高电平
  *   KEY2  -> PC13 (EXTI13)，按下高电平
  *   串口  -> USART1 TX=PA9 / RX=PA10，板载 CH340，115200 8N1
+ *   DHT11 -> VCC 接 3V3、GND 接地、DATA(SDA/OUT) 接 PE6（单总线，需上拉电阻）
  *
  * 功能：
  *   1. SysTick 1ms 时基驱动七色 LED 自动循环，每色保持 COLOR_HOLD_MS
@@ -22,7 +23,8 @@
  *        发 3 -> 蜂鸣器响
  *        发 4 -> 蜂鸣器不响
  *      收到 1/2 后自动循环暂停，按 K1 可恢复自动循环
- *   5. 未使用任何通用定时器 TIM
+ *   5. DHT11：每 DHT11_REPORT_MS 读取一次温湿度，串口上报电脑
+ *   6. 未使用任何通用定时器 TIM
  *============================================================================*/
 
 /* 蜂鸣器：高电平响 */
@@ -47,6 +49,15 @@
 
 #define UART_BAUD_RATE          115200U
 #define UART_RX_BUF_SIZE        128U
+
+/* DHT11 单总线：DATA = PE6 */
+#define DHT11_GPIO_PORT         GPIOE
+#define DHT11_GPIO_PIN          GPIO_Pin_6
+#define DHT11_OUT_0()           GPIO_ResetBits(DHT11_GPIO_PORT, DHT11_GPIO_PIN)
+#define DHT11_OUT_1()           GPIO_SetBits(DHT11_GPIO_PORT, DHT11_GPIO_PIN)
+#define DHT11_IN()              GPIO_ReadInputDataBit(DHT11_GPIO_PORT, DHT11_GPIO_PIN)
+#define DHT11_REPORT_MS         (2000U)     /* 温湿度上报周期，单位 ms */
+#define DHT11_US_LOOP           (8U)        /* us 延时循环系数（按 72MHz 估算，见 Delay_Us） */
 
 /* SysTick 毫秒计数器 */
 static volatile uint32_t s_msTicks = 0U;
@@ -80,6 +91,22 @@ static void Delay_Ms(uint32_t ms)
     uint32_t start = s_msTicks;
     while ((s_msTicks - start) < ms) {
         /* 等待 SysTick 中断推进计数 */
+    }
+}
+
+/**
+ * @brief 微秒级软件延时（DHT11 单总线时序用）
+ * @note  基于 72MHz 主频的空循环估算：一次循环约 3 条指令 ≈ 0.1us，
+ *        故 1us 约需 8 次循环（DHT11_US_LOOP）。如需精确请用示波器校准该系数。
+ */
+static void Delay_Us(uint32_t us)
+{
+    volatile uint32_t i;
+    while (us--) {
+        i = DHT11_US_LOOP;
+        while (i--) {
+            __NOP();
+        }
     }
 }
 
@@ -376,11 +403,152 @@ static void UART_Command_Process(uint8_t data)
 }
 
 /*=============================================================================
+ * DHT11 温湿度传感器（单总线 DATA = PE6）
+ *   时序：主机拉低>=18ms 发起始 -> 拉高 20~40us -> 切输入等待
+ *         DHT 回 80us 低 + 80us 高 -> 40bit 数据（每位 50us 低 + 26~70us 高）
+ *   数据：湿度整数/小数、温度整数/小数、校验和（前 4 字节和 = 第 5 字节）
+ *============================================================================*/
+
+/** @brief PE6 切为推挽输出（主机驱动总线） */
+static void DHT11_Mode_Out(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+    GPIO_InitStructure.GPIO_Pin = DHT11_GPIO_PIN;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(DHT11_GPIO_PORT, &GPIO_InitStructure);
+}
+
+/** @brief PE6 切为浮空输入（读取 DHT 数据） */
+static void DHT11_Mode_In(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+    GPIO_InitStructure.GPIO_Pin = DHT11_GPIO_PIN;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(DHT11_GPIO_PORT, &GPIO_InitStructure);
+}
+
+static void DHT11_Init(void)
+{
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE, ENABLE);
+    DHT11_Mode_Out();
+    DHT11_OUT_1();                  /* 空闲时总线保持高电平 */
+}
+
+/** @brief 主机发起始信号 */
+static void DHT11_Start(void)
+{
+    DHT11_Mode_Out();
+    DHT11_OUT_0();
+    Delay_Ms(20U);                  /* 拉低至少 18ms */
+    DHT11_OUT_1();
+    Delay_Us(30U);                  /* 拉高 20~40us */
+    DHT11_Mode_In();                /* 切输入，等待 DHT 响应 */
+}
+
+/**
+ * @brief 等待 DHT 把总线拉到指定电平，带超时保护
+ * @param level : Bit_SET 等待高电平 / Bit_RESET 等待低电平
+ * @param us    : 超时时间（us）
+ * @retval 0 成功等到，1 超时
+ */
+static uint8_t DHT11_WaitLevel(uint8_t level, uint16_t us)
+{
+    while (DHT11_IN() != level) {
+        if (us-- == 0U) {
+            return 1U;              /* 超时 */
+        }
+        Delay_Us(1U);
+    }
+    return 0U;
+}
+
+/** @brief 读 1 字节（MSB 先） */
+static uint8_t DHT11_ReadByte(void)
+{
+    uint8_t i;
+    uint8_t byte = 0U;
+
+    for (i = 0U; i < 8U; i++) {
+        /* 每位以 50us 低电平开始，等它变高 */
+        if (DHT11_WaitLevel(Bit_SET, 100U) != 0U) {
+            break;
+        }
+        /* 高电平 26~28us 为 0，70us 为 1：延时 40us 后再采样 */
+        Delay_Us(40U);
+        byte <<= 1;
+        if (DHT11_IN() == Bit_SET) {
+            byte |= 0x01U;
+        }
+        /* 等本bit高电平结束，进入下一位 */
+        if (DHT11_WaitLevel(Bit_RESET, 100U) != 0U) {
+            break;
+        }
+    }
+    return byte;
+}
+
+/**
+ * @brief 读取 DHT11 完整一帧
+ * @param buf : 输出 5 字节 [湿度整数,湿度小数,温度整数,温度小数,校验和]
+ * @retval 0 成功；1 无响应/校验失败
+ */
+static uint8_t DHT11_ReadData(uint8_t *buf)
+{
+    uint8_t i;
+    uint8_t check;
+
+    DHT11_Start();
+
+    /* DHT 响应：80us 低 + 80us 高 */
+    if (DHT11_WaitLevel(Bit_RESET, 100U) != 0U) {
+        return 1U;                  /* 无响应 */
+    }
+    if (DHT11_WaitLevel(Bit_SET, 100U) != 0U) {
+        return 1U;
+    }
+
+    /* 连续读 5 字节 */
+    for (i = 0U; i < 5U; i++) {
+        buf[i] = DHT11_ReadByte();
+    }
+
+    /* 校验和 */
+    check = (uint8_t)(buf[0] + buf[1] + buf[2] + buf[3]);
+    if (check != buf[4]) {
+        return 1U;                  /* 校验失败 */
+    }
+    return 0U;
+}
+
+/** @brief 把温湿度上报到电脑串口，格式：Temp:29C Humi:16% */
+static void DHT11_Report(const uint8_t *buf)
+{
+    uint8_t humi = buf[0];                    /* 湿度整数部分 */
+    uint8_t temp = buf[2];                    /* 温度整数部分 */
+    uint8_t neg  = (uint8_t)(buf[3] & 0x80U); /* 温度符号位：1 表示负温 */
+
+    USART1_SendString("Temp:");
+    if (neg) {
+        USART1_SendByte('-');
+    }
+    USART1_SendByte((uint8_t)('0' + (temp / 10U) % 10U));
+    USART1_SendByte((uint8_t)('0' + (temp % 10U)));
+    USART1_SendString("C Humi:");
+    USART1_SendByte((uint8_t)('0' + (humi / 10U) % 10U));
+    USART1_SendByte((uint8_t)('0' + (humi % 10U)));
+    USART1_SendString("%\r\n");
+}
+
+/*=============================================================================
  * 主函数
  *============================================================================*/
 int main(void)
 {
     uint32_t lastSwitchMs;
+    uint32_t lastDhtMs;
+    uint8_t dhtBuf[5];
 
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
 
@@ -390,15 +558,21 @@ int main(void)
     LED_RGB_Init();
     KEY_EXTI_Init();
     USART1_Init();
+    DHT11_Init();                   /* PE6 初始化为单总线 */
 
-    Delay_Ms(100U);                 /* 等待硬件稳定 */
+    Delay_Ms(100U);                 /* 等待硬件稳定（DHT11 上电后需稳定约 1s） */
+    Delay_Ms(1000U);
 
     LED_RGB_Set(0x00U);             /* 上电全灭 */
     BEEP_OFF();
 
-    USART1_SendString("reset\r\n"); /* 上电 / 按 NRST 发送 */
+    /* 上电标题（对应截图中的三行说明） */
+    USART1_SendString("==== Task08 DHT11 -> USART1 -> PC (SysTick timing) ====\r\n");
+    USART1_SendString("Baud 115200 8-N-1. Sampling DHT11 every 2 seconds.\r\n");
+    USART1_SendString("KEY1 toggles LED, KEY2 toggles BEEP. Type a char to echo.\r\n");
 
     lastSwitchMs = s_msTicks;
+    lastDhtMs = s_msTicks;
 
     while (1) {
         /* 处理串口收到的数据：数字命令执行动作，其它字符回显 */
@@ -408,12 +582,11 @@ int main(void)
             UART_Command_Process(data);
         }
 
-        /* SysTick 定时自动换色（收到 1/2 命令暂停，K1 可恢复） */
+        /* SysTick 定时自动换色（收到 1/2 命令暂停，K1 可恢复）；不上报，避免干扰温湿度输出 */
         if (s_autoCycle && (uint32_t)(s_msTicks - lastSwitchMs) >= COLOR_HOLD_MS) {
             lastSwitchMs = s_msTicks;
             s_colorIndex = (uint8_t)((s_colorIndex + 1U) % LED_COLOR_COUNT);
             LED_RGB_Set(s_colorTable[s_colorIndex]);
-            Report_Color();
         }
 
         /* K1：手动换下一色，并恢复自动循环、重置计时 */
@@ -436,6 +609,16 @@ int main(void)
             } else {
                 BEEP_OFF();
                 USART1_SendString("BEEP: off\r\n");
+            }
+        }
+
+        /* DHT11：每 DHT11_REPORT_MS 读取一次温湿度并上报电脑 */
+        if ((uint32_t)(s_msTicks - lastDhtMs) >= DHT11_REPORT_MS) {
+            lastDhtMs = s_msTicks;
+            if (DHT11_ReadData(dhtBuf) == 0U) {
+                DHT11_Report(dhtBuf);
+            } else {
+                USART1_SendString("DHT11 ERROR\r\n");   /* 无响应或校验失败 */
             }
         }
     }
